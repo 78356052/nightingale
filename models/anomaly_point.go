@@ -83,7 +83,7 @@ func ConvertAnomalyPoints(value model.Value) (lst []AnomalyPoint) {
 
 		for _, item := range items {
 			if len(item.Values) == 0 {
-				return
+				continue
 			}
 
 			last := item.Values[len(item.Values)-1]

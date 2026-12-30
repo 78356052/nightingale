@@ -16,7 +16,6 @@ import (
 	"github.com/ccfos/nightingale/v6/alert/astats"
 	"github.com/ccfos/nightingale/v6/alert/common"
 	"github.com/ccfos/nightingale/v6/alert/process"
-	"github.com/ccfos/nightingale/v6/dscache"
 	"github.com/ccfos/nightingale/v6/models"
 	"github.com/ccfos/nightingale/v6/pkg/ctx"
 	"github.com/ccfos/nightingale/v6/pkg/hash"
@@ -176,7 +175,11 @@ func (arw *AlertRuleWorker) Eval() {
 
 	switch typ {
 	case models.PROMETHEUS:
-		anomalyPoints, err = arw.GetPromAnomalyPoint(cachedRule.RuleConfig)
+		if cachedRule.IsPrometheusV2() {
+			anomalyPoints, recoverPoints, err = arw.GetAnomalyPoint(cachedRule, arw.DatasourceId)
+		} else {
+			anomalyPoints, err = arw.GetPromAnomalyPoint(cachedRule.RuleConfig)
+		}
 	case models.HOST:
 		anomalyPoints, err = arw.GetHostAnomalyPoint(cachedRule.RuleConfig)
 	case models.LOKI:
@@ -1465,38 +1468,31 @@ func (arw *AlertRuleWorker) GetAnomalyPoint(rule *models.AlertRule, dsId int64) 
 
 	arw.Inhibit = ruleQuery.Inhibit
 	if len(ruleQuery.Queries) > 0 {
+		queryData, exists := arw.seriesQuery(rule, dsId)
+		if !exists {
+			arw.Processor.Stats.CounterRuleEvalErrorTotal.WithLabelValues(fmt.Sprint(dsId), GET_CLIENT, arw.Processor.BusiGroupCache.GetNameByBusiGroupId(rule.GroupId), fmt.Sprint(rule.Id)).Inc()
+			arw.Processor.Stats.GaugeQuerySeriesCount.WithLabelValues(fmt.Sprint(rule.Id), fmt.Sprint(dsId), "0").Set(-2)
+			return points, recoverPoints, fmt.Errorf("rule_eval:%d datasource:%d not exists", rule.Id, dsId)
+		}
+		ctx := context.WithValue(context.Background(), "delay", int64(rule.Delay))
 		seriesStore := make(map[uint64]models.DataResp)
 		seriesTagIndexes := make(map[string]map[uint64][]uint64, 0)
 		for i, query := range ruleQuery.Queries {
 			seriesTagIndex := make(map[uint64][]uint64)
 
-			plug, exists := dscache.DsCache.Get(rule.Cate, dsId)
-			if !exists {
-				logger.Warningf("rule_eval rid:%d datasource:%d not exists", rule.Id, dsId)
-				arw.Processor.Stats.CounterRuleEvalErrorTotal.WithLabelValues(fmt.Sprintf("%v", arw.Processor.DatasourceId()), GET_CLIENT, arw.Processor.BusiGroupCache.GetNameByBusiGroupId(arw.Rule.GroupId), fmt.Sprintf("%v", arw.Rule.Id)).Inc()
-
-				arw.Processor.Stats.GaugeQuerySeriesCount.WithLabelValues(
-					fmt.Sprintf("%v", arw.Rule.Id),
-					fmt.Sprintf("%v", arw.Processor.DatasourceId()),
-					fmt.Sprintf("%v", i),
-				).Set(-2)
-
-				return points, recoverPoints, fmt.Errorf("rule_eval:%d datasource:%d not exists", rule.Id, dsId)
-			}
-
-			ctx := context.WithValue(context.Background(), "delay", int64(rule.Delay))
-			series, err := plug.QueryData(ctx, query)
+			series, err := queryData(ctx, query)
 			arw.Processor.Stats.CounterQueryDataTotal.WithLabelValues(fmt.Sprintf("%d", arw.DatasourceId), fmt.Sprintf("%d", rule.Id)).Inc()
 			if err != nil {
 				logger.Warningf("rule_eval rid:%d query data error: %v", rule.Id, err)
-				arw.Processor.Stats.CounterRuleEvalErrorTotal.WithLabelValues(fmt.Sprintf("%v", arw.Processor.DatasourceId()), GET_CLIENT, arw.Processor.BusiGroupCache.GetNameByBusiGroupId(arw.Rule.GroupId), fmt.Sprintf("%v", arw.Rule.Id)).Inc()
+				arw.Processor.Stats.CounterRuleEvalErrorTotal.WithLabelValues(fmt.Sprintf("%v", arw.Processor.DatasourceId()), QUERY_DATA, arw.Processor.BusiGroupCache.GetNameByBusiGroupId(arw.Rule.GroupId), fmt.Sprintf("%v", arw.Rule.Id)).Inc()
+				arw.Processor.Stats.CounterQueryDataErrorTotal.WithLabelValues(fmt.Sprintf("%d", dsId)).Inc()
 				arw.Processor.Stats.GaugeQuerySeriesCount.WithLabelValues(
 					fmt.Sprintf("%v", arw.Rule.Id),
 					fmt.Sprintf("%v", arw.Processor.DatasourceId()),
 					fmt.Sprintf("%v", i),
 				).Set(-1)
 
-				return points, recoverPoints, fmt.Errorf("rule_eval:%d query data error: %v", rule.Id, err)
+				return points, recoverPoints, fmt.Errorf("rule_eval:%d query data error: %w", rule.Id, err)
 			}
 
 			arw.Processor.Stats.GaugeQuerySeriesCount.WithLabelValues(
@@ -1647,55 +1643,62 @@ func (arw *AlertRuleWorker) GetAnomalyPoint(rule *models.AlertRule, dsId int64) 
 		}
 
 		if ruleQuery.NodataTrigger.Enable {
-
-			now := time.Now().Unix()
-
-			// 使用 arw.LastSeriesStore 检查上次查询结果
-			if len(arw.LastSeriesStore) > 0 {
-				// 遍历上次的曲线数据
-				for hash, lastSeries := range arw.LastSeriesStore {
-
-					if ruleQuery.NodataTrigger.ResolveAfterEnable {
-						lastTs, _, exists := lastSeries.Last()
-						if !exists {
-							continue
-						}
-
-						// 检查是否超过 resolve_after 时间
-						if now-int64(lastTs) > int64(ruleQuery.NodataTrigger.ResolveAfter) {
-							logger.Infof("rule_eval rid:%d series:%+v resolve after %d seconds now:%d lastTs:%d", rule.Id, lastSeries, ruleQuery.NodataTrigger.ResolveAfter, now, int64(lastTs))
-							delete(arw.LastSeriesStore, hash)
-							continue
-						}
-					}
-
-					// 检查是否在本次查询结果中存在
-					if _, exists := seriesStore[hash]; !exists {
-						// 生成无数据告警点
-						point := models.AnomalyPoint{
-							Key:         lastSeries.MetricName(),
-							Labels:      lastSeries.Metric,
-							Timestamp:   now,
-							Value:       0,
-							Values:      fmt.Sprintf("nodata since %v", time.Unix(now, 0).Format("2006-01-02 15:04:05")),
-							Severity:    ruleQuery.NodataTrigger.Severity,
-							Triggered:   true,
-							Query:       fmt.Sprintf("nodata check for %s", lastSeries.LabelsString()),
-							TriggerType: models.TriggerTypeNodata,
-						}
-						points = append(points, point)
-						logger.Infof("rule_eval rid:%d nodata point:%+v", rule.Id, point)
-					}
-				}
-
-			}
-
-			// 更新 arw.LastSeriesStore
-			for hash, series := range seriesStore {
-				arw.LastSeriesStore[hash] = series
-			}
+			missing := arw.nodataPoints(ruleQuery.NodataTrigger, seriesStore, time.Now().Unix())
+			points = append(points, missing...)
 		}
 	}
 
 	return points, recoverPoints, nil
+}
+
+// nodataPoints compares complete query results before joins or threshold filtering.
+// A missing series stays in the snapshot until it reappears or expires.
+func (arw *AlertRuleWorker) nodataPoints(trigger models.NodataTrigger, current map[uint64]models.DataResp, now int64) []models.AnomalyPoint {
+	var points []models.AnomalyPoint
+	isProm := arw.Rule.Cate == models.PROMETHEUS
+	for key, previous := range arw.LastSeriesStore {
+		if _, present := current[key]; present {
+			continue
+		}
+		ts, _, ok := previous.Last()
+		if trigger.ResolveAfterEnable {
+			if !ok {
+				continue
+			}
+			if now-int64(ts) > int64(trigger.ResolveAfter) {
+				delete(arw.LastSeriesStore, key)
+				continue
+			}
+		}
+
+		var query string
+		since := now
+		if isProm {
+			// Event hashes include the query. Two refs can have identical labels.
+			query = fmt.Sprintf("nodata check for $%s: %s", previous.Ref, previous.Query)
+			since = int64(ts)
+		} else {
+			query = fmt.Sprintf("nodata check for %s", previous.LabelsString())
+		}
+		points = append(points, models.AnomalyPoint{
+			Key:         previous.MetricName(),
+			Labels:      previous.Metric,
+			Timestamp:   now,
+			Values:      fmt.Sprintf("nodata since %v", time.Unix(since, 0).Format("2006-01-02 15:04:05")),
+			Severity:    trigger.Severity,
+			Triggered:   true,
+			Query:       query,
+			TriggerType: models.TriggerTypeNodata,
+		})
+	}
+
+	for key, series := range current {
+		if isProm {
+			// A delayed query can return an old sample. Record when we last saw it.
+			_, value, _ := series.Last()
+			series.Values = [][]float64{{float64(now), value}}
+		}
+		arw.LastSeriesStore[key] = series
+	}
+	return points
 }

@@ -238,11 +238,13 @@ func (p *Processor) BuildEvent(anomalyPoint models.AnomalyPoint, from string, no
 
 	if anomalyPoint.TriggerType == models.TriggerTypeNodata {
 		event.TriggerValue = "nodata"
-		ruleConfig := models.RuleQuery{}
-		json.Unmarshal([]byte(p.rule.RuleConfig), &ruleConfig)
-		ruleConfig.TriggerType = anomalyPoint.TriggerType
-		b, _ := json.Marshal(ruleConfig)
-		event.RuleConfig = string(b)
+		var ruleConfig map[string]interface{}
+		if err := json.Unmarshal([]byte(p.rule.RuleConfig), &ruleConfig); err == nil && ruleConfig != nil {
+			ruleConfig["trigger_type"] = anomalyPoint.TriggerType
+			b, _ := json.Marshal(ruleConfig)
+			event.RuleConfig = string(b)
+			event.RuleConfigJson = ruleConfig
+		}
 	}
 
 	if err := json.Unmarshal([]byte(p.rule.Annotations), &event.AnnotationsJSON); err != nil {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/jinzhu/copier"
 	"github.com/pkg/errors"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/match"
 	"github.com/toolkits/pkg/logger"
 	"github.com/toolkits/pkg/str"
@@ -626,6 +627,34 @@ func (ar *AlertRule) UpdateColumn(ctx *ctx.Context, column string, value interfa
 
 	if column == "severity" {
 		severity := int(value.(float64))
+		if ar.IsPrometheusV2() {
+			// Only update a single active trigger, preserving the full v2 query configuration.
+			var config map[string]interface{}
+			if err := json.Unmarshal([]byte(ar.RuleConfig), &config); err != nil {
+				return err
+			}
+			nodata, _ := config["nodata_trigger"].(map[string]interface{})
+			triggers, _ := config["triggers"].([]interface{})
+			if config["exp_trigger_disable"] == true {
+				triggers = nil
+			}
+			if nodata["enable"] == true {
+				triggers = append(triggers, nodata)
+			}
+			if len(triggers) != 1 {
+				return nil
+			}
+			trigger, ok := triggers[0].(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("invalid Prometheus v2 trigger")
+			}
+			trigger["severity"] = severity
+			b, err := json.Marshal(config)
+			if err != nil {
+				return err
+			}
+			return DB(ctx).Model(ar).UpdateColumn("rule_config", string(b)).Error
+		}
 		if ar.Cate == PROMETHEUS {
 			var ruleConfig PromRuleConfig
 			err := json.Unmarshal([]byte(ar.RuleConfig), &ruleConfig)
@@ -801,6 +830,12 @@ func (ar *AlertRule) FillSeverities() error {
 				m[rule.Queries[i].Severity] = struct{}{}
 			}
 		} else {
+			if ar.Cate == PROMETHEUS && rule.NodataTrigger.Enable {
+				m[rule.NodataTrigger.Severity] = struct{}{}
+			}
+			if ar.Cate == PROMETHEUS && rule.ExpTriggerDisable {
+				rule.Triggers = nil
+			}
 			for i := range rule.Triggers {
 				m[rule.Triggers[i].Severity] = struct{}{}
 			}
@@ -1197,6 +1232,10 @@ func AlertRuleStatistics(ctx *ctx.Context) (*Statistics, error) {
 
 func (ar *AlertRule) IsPrometheusRule() bool {
 	return ar.Prod == METRIC && ar.Cate == PROMETHEUS
+}
+
+func (ar *AlertRule) IsPrometheusV2() bool {
+	return ar.Cate == PROMETHEUS && gjson.Get(ar.RuleConfig, "version").String() == "v2"
 }
 
 func (ar *AlertRule) IsLokiRule() bool {
